@@ -1,15 +1,8 @@
 import streamlit as st
 import json
 import requests
-import pandas as pd
-import numpy as np
-import os
 from typing import List, Dict, Any, Union
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
-
-# Define a session state key for applied fix tracking if not already defined globally
-if 'applied_fixes_log' not in st.session_state:
-    st.session_state.applied_fixes_log = []
 
 def get_llm_recommendations_structured(issues_summary_str: Union[str, Dict[str, Any]]) -> List[Dict[str, str]]:
     """
@@ -130,150 +123,21 @@ Try to maintain context. If a previous fix might affect a subsequent one, briefl
         return []
 
 
-def display_and_apply_fixes_structured(fixes_list: List[Dict[str, str]], fix_key_prefix: str) -> None:
-    """
-    Displays the AI recommendations and provides UI for applying fixes.
-    Args:
-        fixes_list: List of dictionaries containing fix recommendations.
-        fix_key_prefix: A unique prefix for widget keys to avoid conflicts.
-    """
+def display_fixes_structured(fixes_list: List[Dict[str, Any]]) -> None:
+    """Display AI recommendations as plain text; never execute their code."""
     if not fixes_list:
-        st.warning("No AI recommendations available to display or recommendations are malformed.")
+        st.warning("No AI recommendations available to review.")
         return
 
-    st.info("⚠️ **Important:** AI-generated code can sometimes be imperfect. Always review the code and understand its implications before applying it to your data. Applied fixes modify a copy of your data for this session.")
-
-    for i, fix in enumerate(fixes_list):
-        # Validate fix structure
-        if not all(key in fix for key in ["title", "explanation", "fix_description", "code", "affected_columns"]):
-            st.warning(f"Recommendation {i+1} is malformed and will be skipped. Received: {fix}")
+    st.info("Suggestions are for review only. DataGuard does not execute Python or modify your data.")
+    required = {"title", "explanation", "fix_description", "code", "affected_columns"}
+    for i, fix in enumerate(fixes_list, 1):
+        if not isinstance(fix, dict) or not required.issubset(fix) or not isinstance(fix["code"], str):
+            st.warning(f"Recommendation {i} is malformed and was skipped.")
             continue
-
-        with st.expander(f"Recommendation {i+1}: {fix['title']}"):
-            st.markdown(f"**🤔 Why this is an issue:** {fix['explanation']}")
-            st.markdown(f"**💡 Suggested Fix:** {fix['fix_description']}")
-            st.markdown(f"**🎯 Primarily Affects Columns:** `{fix.get('affected_columns', 'N/A')}`")
-
-            st.code(fix['code'], language='python')
-
-            button_key = f"{fix_key_prefix}_apply_fix_{i}"
-            apply_button_placeholder = st.empty()
-
-            if apply_button_placeholder.button(f"Apply Fix: {fix['title']}", key=button_key, help="Review code before applying!"):
-                with st.spinner(f"Applying fix: {fix['title']}..."):
-                    original_df_head = st.session_state.df_modified.head().copy()
-                    original_df_shape = st.session_state.df_modified.shape
-                    original_missing_sum = st.session_state.df_modified.isna().sum().sum()
-
-                    # Store current df_modified for potential undo
-                    if 'undo_history' not in st.session_state:
-                        st.session_state.undo_history = []
-                    st.session_state.undo_history.append(st.session_state.df_modified.copy())
-                    if len(st.session_state.undo_history) > 5: # Keep last 5 undo states
-                        st.session_state.undo_history.pop(0)
-
-
-                    # Apply fix using safe evaluation
-                    temp_df = st.session_state.df_modified.copy() # Work on a temporary copy for this specific fix
-                    
-                    # Safe evaluation environment
-                    namespace = {
-                        'pd': pd,
-                        'np': np,
-                        'df': temp_df  # Operate on the temporary DataFrame
-                    }
-                    
-                    # Capture stdout/stderr during execution
-                    from io import StringIO
-                    import sys
-                    old_stdout = sys.stdout
-                    old_stderr = sys.stderr
-                    redirected_output = sys.stdout = StringIO()
-                    redirected_error = sys.stderr = StringIO()
-
-                    try:
-                        # Clean up potential indentation issues from AI
-                        cleaned_code = "\n".join([line.lstrip() for line in fix['code'].split('\n')])
-                        print(f"\n--- Executing Code ---\n{cleaned_code}\n---", file=old_stdout) # Print code being executed to original stdout
-                        
-                        exec(cleaned_code, namespace)
-
-                        # Restore stdout/stderr
-                        sys.stdout = old_stdout
-                        sys.stderr = old_stderr
-
-                        captured_output = redirected_output.getvalue()
-                        captured_error = redirected_error.getvalue()
-
-                        modified_df_intermediate = namespace['df'] # Retrieve the modified df from the namespace
-
-                        if not modified_df_intermediate.equals(st.session_state.df_modified):
-                            st.session_state.df_modified = modified_df_intermediate # Update the main modified df
-                            st.session_state.applied_fixes_log.append({
-                                "title": fix['title'],
-                                "code": fix['code']
-                            })
-                            st.success(f"Fix '{fix['title']}' applied successfully!")
-
-                            if captured_output:
-                                st.markdown("##### Output from fix code:")
-                                st.code(captured_output)
-                            if captured_error:
-                                st.error("##### Error during fix code execution:")
-                                st.code(captured_error)
-
-                            # Show before/after comparison more effectively
-                            st.markdown("##### Data Preview (First 5 Rows):")
-                            col1, col2 = st.columns(2)
-                            with col1:
-                                st.write("**Before Fix:**")
-                                st.data_editor(original_df_head, height=200, key=f"{button_key}_before_data_editor", disabled=True, use_container_width=True)
-                            with col2:
-                                st.write("**After Fix:**")
-                                st.data_editor(st.session_state.df_modified.head(), height=200, key=f"{button_key}_after_data_editor", disabled=True, use_container_width=True)
-
-                            # Show impact statistics
-                            st.markdown("##### Impact Statistics:")
-                            impact_data = {
-                                "Metric": ["Rows", "Columns", "Missing Values"],
-                                "Before": [original_df_shape[0], original_df_shape[1], original_missing_sum],
-                                "After": [st.session_state.df_modified.shape[0], st.session_state.df_modified.shape[1], st.session_state.df_modified.isna().sum().sum()]
-                            }
-                            st.table(pd.DataFrame(impact_data))
-                            st.session_state.fix_applied_once = True # Flag to allow rerun for UI update
-                        else:
-                            st.warning("Applying this fix resulted in no changes to the dataset.")
-                            if captured_output:
-                                st.markdown("##### Output from fix code:")
-                                st.code(captured_output)
-                            if captured_error:
-                                st.error("##### Error during fix code execution:")
-                                st.code(captured_error)
-                            # Remove the last item from undo history as no change occurred
-                            if st.session_state.undo_history:
-                                st.session_state.undo_history.pop()
-
-                    except Exception as e:
-                        # Ensure stdout/stderr are restored even if an error occurs
-                        sys.stdout = old_stdout
-                        sys.stderr = old_stderr
-
-                        captured_output = redirected_output.getvalue()
-                        captured_error = redirected_error.getvalue()
-
-                        st.error(f"Error applying fix '{fix['title']}': {str(e)}")
-                        st.error("The AI-generated code snippet might be incorrect or not applicable to your current dataset.")
-                        if captured_output:
-                                st.markdown("##### Output from fix code:")
-                                st.code(captured_output)
-                        if captured_error:
-                                st.error("##### Error during fix code execution:")
-                                st.code(captured_error)
-
-                        # Remove the last item from undo history as the fix failed
-                        if st.session_state.undo_history:
-                            st.session_state.undo_history.pop()
-                
-                # Rerun to update UI elements, especially if tabs are involved
-                # or to correctly reflect the modified data in other parts of the app.
-                st.rerun()
+        with st.expander(f"Recommendation {i}"):
+            st.text(str(fix["title"]))
+            st.text(f"Why this is an issue: {fix['explanation']}")
+            st.text(f"Suggested fix: {fix['fix_description']}")
+            st.text(f"Affected columns: {fix['affected_columns']}")
+            st.code(fix["code"], language="python")
