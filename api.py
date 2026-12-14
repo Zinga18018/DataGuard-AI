@@ -1,7 +1,6 @@
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import JSONResponse
 import pandas as pd
-import numpy as np # Needed for exec namespace
 from ydata_profiling import ProfileReport
 import json
 import os
@@ -224,34 +223,11 @@ Try to maintain context. If a previous fix might affect a subsequent one, briefl
         print(f"An unexpected error occurred while getting AI recommendations: {e}")
         raise HTTPException(status_code=500, detail=f"An unexpected error occurred: {e}")
 
-# Endpoint for applying fixes
-@app.post("/apply-fix", tags=["Data"])
-async def apply_fix(data: Dict[str, Any], fix_code: str):
-    """
-    Applies a given fix (Pandas code) to the provided data.
-    Data is expected as a dictionary that can be loaded into a DataFrame.
-    """
-    try:
-        # Load data from the request body into a DataFrame
-        df = pd.DataFrame.from_dict(data)
-
-        # Create a namespace for executing the code
-        namespace = {
-            'pd': pd,
-            'np': np, # Include numpy as it's often used with pandas
-            'df': df  # The DataFrame to operate on
-        }
-
-        # Execute the code snippet
-        exec(fix_code, namespace)
-
-        # Retrieve the modified DataFrame from the namespace
-        modified_df = namespace['df']
-
-        # Return the modified DataFrame as a dictionary
-        return modified_df.to_dict(orient='records') # Or 'list', 'series', 'split', 'index', 'tight'
-
-    except Exception as e:
-        # Log the error server-side and return an error response
-        print(f"Error applying fix: {e}")
-        raise HTTPException(status_code=500, detail=f"Error applying fix: {e}") 
+# Preserve a clear migration response for clients of the removed capability.
+@app.post("/apply-fix", tags=["Data"], status_code=410)
+async def apply_fix():
+    """This endpoint no longer accepts or runs user-provided code."""
+    raise HTTPException(
+        status_code=410,
+        detail="Applying Python fixes has been removed. Use /get-recommendations to review suggestions.",
+    )
