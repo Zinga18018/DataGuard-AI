@@ -5,7 +5,7 @@ from ydata_profiling import ProfileReport
 import requests
 import json
 import os
-from ai_integration import get_llm_recommendations_structured, display_and_apply_fixes_structured
+from ai_integration import get_llm_recommendations_structured, display_fixes_structured
 import streamlit.components.v1 as components
 
 # Ollama API configuration
@@ -121,14 +121,10 @@ def init_session_state():
         'df_original': None,
         'data_issues_summary': None,
         'llm_recommendations': None,
-        'df_modified': None,
         'file_uploader_key': 0,
         'last_uploaded_filename': None,
         'data_loaded': False,
-        'undo_history': [], # For storing previous states of df_modified
-        'applied_fixes_log': [], # Log of applied fix titles and code
         'ollama_available': None,
-        'fix_applied_once': False
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -201,14 +197,10 @@ with st.sidebar:
                 df = load_data(uploaded_file)
                 if df is not None:
                     st.session_state.df_original = df.copy()
-                    st.session_state.df_modified = df.copy()
                     st.session_state.data_loaded = True
                     st.session_state.profile_report = None
                     st.session_state.data_issues_summary = None
                     st.session_state.llm_recommendations = None
-                    st.session_state.undo_history = []
-                    st.session_state.applied_fixes_log = []
-                    st.session_state.fix_applied_once = False
                     st.success(f"File '{uploaded_file.name}' loaded successfully!")
                     st.rerun()
                 else:
@@ -216,7 +208,6 @@ with st.sidebar:
             except Exception as e:
                 st.error(f"Error reading file: {e}")
                 st.session_state.df_original = None
-                st.session_state.df_modified = None
                 st.session_state.data_loaded = False
                 st.session_state.file_uploader_key += 1
                 st.rerun()
@@ -252,17 +243,6 @@ with st.sidebar:
     else:
         st.info("Upload a data file to begin.")
 
-    if st.session_state.undo_history:
-        if st.button("Undo Last Applied Fix", key="undo_fix", help="Reverts the last applied data modification."):
-            previous_df_state = st.session_state.undo_history.pop()
-            st.session_state.df_modified = previous_df_state
-            if st.session_state.applied_fixes_log:
-                undone_fix_title = st.session_state.applied_fixes_log.pop()["title"]
-                st.success(f"Successfully reverted the fix: '{undone_fix_title}'.")
-            else:
-                st.success("Last fix undone.")
-            st.rerun()
-
 # --- Main Area for Displaying Information ---
 if not st.session_state.data_loaded:
     st.markdown("### Welcome to FixMyData!")
@@ -277,16 +257,7 @@ if not st.session_state.data_loaded:
 if st.session_state.data_loaded and st.session_state.df_original is not None:
     tab_titles = ["Original Data", "Profiling Report", "AI Diagnosis & Fixes"]
 
-    # Determine if the Modified Data tab and related tabs should be shown
-    show_modified_tab = st.session_state.fix_applied_once or (st.session_state.df_modified is not None and not st.session_state.df_original.equals(st.session_state.df_modified))
-
-    # Build the list of tabs based on whether modified data exists
-    all_tab_titles = tab_titles.copy()
-    if show_modified_tab:
-        all_tab_titles.extend(["Modified Data", "Custom Code", "Applied Fixes Log"])
-
-    # Create the tabs
-    tabs = st.tabs(all_tab_titles)
+    tabs = st.tabs(tab_titles)
 
     # Display content for each tab using indices
     with tabs[0]: # Original Data
@@ -380,8 +351,7 @@ if st.session_state.data_loaded and st.session_state.df_original is not None:
 
             if st.session_state.llm_recommendations:
                 st.markdown("--- \n#### AI Recommended Fixes:")
-                # display_and_apply_fixes_structured function now handles the display and application of fixes
-                display_and_apply_fixes_structured(st.session_state.llm_recommendations, fix_key_prefix="ai_fix")
+                display_fixes_structured(st.session_state.llm_recommendations)
             elif st.session_state.ollama_available:
                  st.info("Click 'Get AI Recommendations' after generating a profile to see suggestions here.")
 
@@ -392,120 +362,6 @@ if st.session_state.data_loaded and st.session_state.df_original is not None:
             else:
                 st.info("Please generate a data profile first to enable AI diagnosis.")
 
-
-
-    # Conditionally display other tabs if show_modified_tab is True
-    if show_modified_tab:
-        # The index of the first conditional tab (Modified Data) will be 3
-        modified_data_tab_index = 3
-        custom_code_tab_index = 4
-        applied_fixes_log_tab_index = 5
-
-        with tabs[modified_data_tab_index]: # Modified Data
-            st.subheader("Preview of Modified Data")
-            if st.session_state.df_modified is not None:
-                if not st.session_state.df_original.equals(st.session_state.df_modified):
-                    st.success("Data has been modified based on applied fixes.")
-                    st.dataframe(st.session_state.df_modified.head(100), height=400, use_container_width=True)
-                    st.write(f"Shape: {st.session_state.df_modified.shape[0]} rows, {st.session_state.df_modified.shape[1]} columns")
-
-                    csv_data = st.session_state.df_modified.to_csv(index=False).encode('utf-8')
-                    if st.download_button("Download Modified CSV",
-                                         data=csv_data,
-                                         file_name=f"{st.session_state.last_uploaded_filename}_modified.csv",
-                                         mime="text/csv"):
-                        st.balloons()
-                else:
-                    st.info("No fixes have been applied yet, or applied fixes resulted in no changes.")
-            else:
-                st.info("Modified data will appear here after fixes are applied.")
-
-
-        with tabs[custom_code_tab_index]: # Custom Code
-            st.subheader("Apply Custom Pandas Code")
-            st.warning("⚠️ **Use with caution!** Code entered here will be executed directly. Ensure it\'s correct and safe. It operates on the currently modified version of your data.")
-            custom_code = st.text_area("Enter your Pandas code here (use \'df\' as the DataFrame variable):", height=150, placeholder="e.g., df.drop(columns=[\'unwanted_column\'], inplace=True)\\nprint(f\'Shape after custom drop: {df.shape}\')")
-
-            if st.button("Apply Custom Code", key="apply_custom_code"):
-                if custom_code and st.session_state.df_modified is not None:
-                    with st.spinner("Applying custom code...\")"):
-                        original_df_head = st.session_state.df_modified.head().copy()
-                        original_df_shape = st.session_state.df_modified.shape
-                        original_missing_sum = st.session_state.df_modified.isna().sum().sum()
-
-                        st.session_state.undo_history.append(st.session_state.df_modified.copy())
-                        if len(st.session_state.undo_history) > 5:
-                            st.session_state.undo_history.pop(0)
-
-                        temp_df = st.session_state.df_modified.copy()
-                        # Removed 'np' from namespace as it's not used in the example placeholder and might cause issues if not imported
-                        namespace = {'pd': pd, 'df': temp_df, 'st': st}
-
-                        try:
-                            from io import StringIO
-                            import sys
-                            old_stdout = sys.stdout
-                            redirected_output = sys.stdout = StringIO()
-
-                            exec(custom_code, namespace)
-
-                            sys.stdout = old_stdout
-                            captured_output = redirected_output.getvalue()
-
-                            modified_df_intermediate = namespace['df']
-
-                            if not modified_df_intermediate.equals(st.session_state.df_modified) or captured_output:
-                                st.session_state.df_modified = modified_df_intermediate
-                                st.session_state.applied_fixes_log.append({
-                                    "title": "Custom Code Execution",
-                                    "code": custom_code
-                                })
-                                st.success("Custom code applied successfully!")
-                                if captured_output:
-                                    st.markdown("##### Output from custom code:")
-                                    st.code(captured_output)
-
-                                st.markdown("##### Data Preview (First 5 Rows):")
-                                col1, col2 = st.columns(2)
-                                with col1:
-                                    st.write("**Before Custom Code:**")
-                                    st.data_editor(original_df_head, height=200, key="custom_before_editor", disabled=True, use_container_width=True)
-                                with col2:
-                                    st.write("**After Custom Code:**")
-                                    st.data_editor(st.session_state.df_modified.head(), height=200, key="custom_after_editor", disabled=True, use_container_width=True)
-
-                                st.markdown("##### Impact Statistics:")
-                                impact_data = {
-                                    "Metric": ["Rows", "Columns", "Missing Values"],
-                                    "Before": [original_df_shape[0], original_df_shape[1], original_missing_sum],
-                                    "After": [st.session_state.df_modified.shape[0], st.session_state.df_modified.shape[1], st.session_state.df_modified.isna().sum().sum()]
-                                }
-                                st.table(pd.DataFrame(impact_data))
-                                st.session_state.fix_applied_once = True
-                            else:
-                                st.warning("Custom code resulted in no changes to the dataset and produced no output.")
-                                if st.session_state.undo_history:
-                                    st.session_state.undo_history.pop()
-
-                        except Exception as e:
-                            st.error(f"Error executing custom code: {str(e)}")
-                            if st.session_state.undo_history:
-                                st.session_state.undo_history.pop()
-                    st.rerun()
-                elif not custom_code:
-                    st.warning("Please enter some code to apply.")
-                else:
-                    st.error("Data not loaded. Upload and process data first.")
-
-
-        with tabs[applied_fixes_log_tab_index]: # Applied Fixes Log
-            st.subheader("Log of Applied Fixes")
-            if st.session_state.applied_fixes_log:
-                for i, log_entry in enumerate(reversed(st.session_state.applied_fixes_log)):
-                    with st.expander(f"{len(st.session_state.applied_fixes_log)-i}. {log_entry['title']}"):
-                        st.code(log_entry['code'], language='python')
-            else:
-                st.info("No fixes have been applied yet in this session.")
 
 
 # Final check if DataFrame couldn't be loaded (e.g., unsupported format not caught by uploader type)
